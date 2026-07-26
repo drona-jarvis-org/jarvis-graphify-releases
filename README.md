@@ -4,6 +4,47 @@
 
 ---
 
+## What's new in v1.2.0 (this build) — ~10x faster scans
+
+- **Parallel enrichment, library intel, and embeddings** — all were strictly
+  sequential (one network call at a time); now they run in a thread pool of
+  **10 workers by default**, configurable via
+  `jarvis-graphify configure --concurrency N [--global]`
+- **Lower default LLM timeout** (300s → 60s, still configurable) and tighter
+  retry backoff — one stuck node no longer stalls a scan for up to 15 minutes
+- **`--no-embedding` flag** on `.` / `update` / `render` to skip building
+  semantic-search vectors for a single run
+
+See [Scan performance](#scan-performance-concurrency--timeouts) below for details.
+
+---
+
+## Business use cases
+
+| Use case | How jarvis-graphify helps |
+|----------|---------------------------|
+| **Onboarding new engineers** | `graph_understanding.md` + the interactive graph replace weeks of "read the code, ask around" with a self-serve map of every entity, its purpose, and its blast radius |
+| **AI coding tool cost control** | Cuts AI assistant token spend 10–50× per query by letting Cursor/Claude/Codex read one pre-computed graph instead of grepping source repeatedly — directly reduces API/subscription cost at scale |
+| **Security & dependency audits** | Every library node carries live OSV.dev vulnerabilities with the exact fixed-in version, plus a maintenance-risk (DECAY) rating — an instant, always-current audit trail without a separate SCA tool |
+| **Secrets / PII exposure review** | Sensitive-data detection flags hardcoded credentials, tokens, and PII across code AND config files (`.env`, `.yaml`, `.json`, certs) before they reach a security review or a customer audit |
+| **Legacy / unfamiliar codebase triage** | Entry-point detection + call-graph traversal show where execution actually starts and how it flows, without reverse-engineering the architecture by hand |
+| **Change-impact assessment** | Measured blast-radius % on every node answers "what breaks if I touch this?" before a refactor or a risky merge, not after |
+| **Safer AI-generated code (brain/hands gateway)** | `assess_plan` catches a plan that's drifted from the actual request before any code is generated; `draft_code` grounds generation in real signatures and rejects hallucinated symbols — cuts AI-introduced bugs in generated PRs |
+| **M&A / due-diligence codebase reviews** | A structured, versioned snapshot of an entire codebase's architecture, dependencies, and risk posture — generated in minutes, no source access required beyond the scan itself |
+| **Compliance & audit trails** | Versioned scans (`<project>_vN`), scan metadata (who/when/where), and feedback logs give a defensible history of what the codebase looked like at any point in time |
+
+## Benefits
+
+- **10–50× lower AI token cost** on every codebase question, once integrated with Cursor/Claude Code/Codex
+- **Minutes, not weeks**, to produce a navigable map of an unfamiliar codebase
+- **Always-current vulnerability intel** — no separate SCA subscription, no stale CVE database
+- **Works with any LLM** — your own self-hosted model, a corporate gateway, or a cloud provider; nothing proprietary required
+- **Fully offline option** — local Ollama backend + bundled offline graph.html, zero code leaves your machine
+- **Scales to your infrastructure** — configurable concurrency turns scan time from "make coffee" into "wait a few seconds" without touching a line of code
+- **Plugs into what you already use** — MCP tools for Cursor/Claude Code/Codex, or the plain CLI/JSON output for anything else
+
+---
+
 ## Install — one command
 
 **macOS / Linux:**
@@ -292,8 +333,8 @@ pip install boto3
 
 | Command | What it does |
 |---------|-------------|
-| `jarvis-graphify configure` (alias `setup`) | pick mode + backend + url/key/model; `--global`, `--embedding-model` |
-| `jarvis-graphify .` | full scan + enrich (default). Flags: `--no-enrich --offline --no-integrate -v --out` |
+| `jarvis-graphify configure` (alias `setup`) | pick mode + backend + url/key/model; `--global`, `--embedding-model`, `--concurrency` |
+| `jarvis-graphify .` | full scan + enrich (default). Flags: `--no-enrich --offline --no-integrate --no-embedding -v --out` |
 | `jarvis-graphify update .` | incremental — only changed files |
 | `jarvis-graphify render .` | finalise AI-filled graph.json -> version, metadata, push |
 | `jarvis-graphify serve-mcp .` | MCP server (10 tools) for Claude Code / Cursor / Codex |
@@ -301,7 +342,7 @@ pip install boto3
 | `jarvis-graphify find "..."` | semantic/keyword symbol search (JSON) |
 | `jarvis-graphify assess "..." --steps a,b` | drift check before coding (graph + LLM) |
 | `jarvis-graphify draft "..." --targets X` | grounded, verified code generation via your custom model |
-| `jarvis-graphify embed .` | build semantic vectors from existing graph.json |
+| `jarvis-graphify embed .` | build semantic vectors from existing graph.json (parallel, `--concurrency` at a time) |
 | `jarvis-graphify render-html .` | rebuild only graph.html (offline, no LLM) |
 | `jarvis-graphify server-config ...` | set Jarvis push target (`--show` / `--clear`) |
 | `jarvis-graphify integrate` | (re)write Cursor/Claude/Codex rules + MCP registration |
@@ -326,6 +367,9 @@ jarvis-graphify configure --mode cursor --yes
 jarvis-graphify configure --mode codex  --yes
 
 jarvis-graphify configure --force        # overwrite existing settings.json
+
+jarvis-graphify configure --concurrency 20              # scan faster: 20 nodes/libraries in parallel
+jarvis-graphify configure --concurrency 20 --global     # same, machine-wide (every project)
 ```
 
 | Flag | Meaning |
@@ -337,6 +381,8 @@ jarvis-graphify configure --force        # overwrite existing settings.json
 | `--model_name` (alias `--model`) | model name (litellm / ollama; optional for jarvis_server) |
 | `--yes` | accept the sensitive-data caution for AI modes |
 | `--force` | overwrite existing config |
+| `--concurrency N` | nodes/libraries/embeddings enriched in parallel per batch (default: **10**) — see [Scan performance](#scan-performance-concurrency--timeouts) |
+| `--embedding-model [name]` | enable semantic search — set + download an embedding model (default: `nomic-embed-text` via local Ollama) |
 
 ### `jarvis-graphify [scan]` — full scan (default command)
 
@@ -348,6 +394,7 @@ jarvis-graphify . --no-enrich            # structure + secrets only, no LLM (AI-
 jarvis-graphify . --no-integrate         # skip Cursor/Claude/Codex rule injection
 jarvis-graphify . --out /tmp/my-graph    # custom output directory
 jarvis-graphify . -v                     # verbose — show each node as enriched
+jarvis-graphify . --no-embedding         # skip building semantic-search embeddings this run
 ```
 
 Each enriched scan bumps the version (`<project>_vN`), writes `graph.json` /
@@ -363,6 +410,7 @@ jarvis-graphify update /path/to/project  # update a specific project
 jarvis-graphify update --no-enrich       # reuse summaries; leave changed nodes empty (AI modes)
 jarvis-graphify update --force-libraries # also re-enrich library summaries
 jarvis-graphify update -v                # verbose
+jarvis-graphify update --no-embedding    # skip re-embedding this run
 ```
 
 ### `jarvis-graphify render` — finalise a scan from graph.json (AI modes)
@@ -370,7 +418,26 @@ jarvis-graphify update -v                # verbose
 ```bash
 jarvis-graphify render .                 # re-render html/md/feedback, assign next
                                          # version, record metadata, push to server
+jarvis-graphify render . --no-embedding  # skip embeddings for this render
 ```
+
+### `jarvis-graphify embed` — build semantic-search vectors
+
+Embeddings power **semantic** search (`find` / `ask` / MCP `find_symbol`) — matching by
+meaning instead of exact keywords. Once an embedding model is configured
+(`jarvis-graphify configure --embedding-model`), vectors are built **automatically**
+every time you run `jarvis-graphify .` / `update` / `render` (skip a single run with
+`--no-embedding`). Use the standalone `embed` command to (re)build the index alone —
+no re-scan, no re-enrichment — e.g. the first time you turn embeddings on for an
+already-scanned project, or after switching embedding models:
+
+```bash
+jarvis-graphify embed .                                    # build from the existing graph.json
+jarvis-graphify embed . --embedding-model nomic-embed-text  # (re)configure the model, then build
+```
+
+Vectors are written to `graph_embeddings.json`, embedded `--concurrency` nodes at a
+time via a thread pool (same setting as scan/update).
 
 ### `jarvis-graphify server-config` — Jarvis server push target
 
@@ -423,6 +490,38 @@ jarvis-graphify update -v                # verbose — show each updated node
 | **Library / import** | Summary always reused (use `--force-libraries` to refresh) |
 
 > First run with `update`: if no `graph.json` exists yet, it performs a full scan automatically.
+
+---
+
+## Scan performance (concurrency & timeouts)
+
+Enrichment, library vulnerability lookups, and embeddings are all independent
+per-node network calls, so they run in a **thread pool of `concurrency` workers**
+instead of one call at a time — the default (**10**) cuts scan time roughly
+10x over the old sequential behaviour on medium/large codebases.
+
+```bash
+jarvis-graphify configure --concurrency 20            # this project
+jarvis-graphify configure --concurrency 20 --global   # every project on this machine
+```
+
+Stored in `settings.json` under `"scan": { "concurrency": 10 }`. Raise it if your
+backend has spare capacity; lower it if you're hitting rate limits (HTTP 429) on a
+shared/rate-limited endpoint.
+
+**Per-request timeout** — each LLM call defaults to a 60s timeout (`timeout` in the
+backend's block in `settings.json`), with up to 3 retries on transient failures
+(429/5xx/timeouts) using a short bounded backoff. Raise `timeout` if you're running a
+large local model that's genuinely slow to respond:
+
+```json
+{
+  "llm": {
+    "backend": "ollama",
+    "ollama": { "base_url": "http://127.0.0.1:11434", "model": "qwen3:14b", "timeout": 180 }
+  }
+}
+```
 
 ---
 
